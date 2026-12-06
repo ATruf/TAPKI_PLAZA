@@ -2,7 +2,6 @@ import argparse
 import asyncio
 
 from app.db import execute_sql, init_db, select_rows
-from app.instance_lock import acquire_instance_lock
 from app.validation import validate_login, validate_password
 
 
@@ -42,8 +41,4 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--reset-password', metavar='LOGIN', help='задать новый пароль существующего пользователя')
     args = parser.parse_args()
-    try:
-        acquire_instance_lock()
-    except RuntimeError as error:
-        raise SystemExit(str(error))
     asyncio.run(main(args.reset_password))
