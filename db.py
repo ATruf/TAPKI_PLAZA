@@ -157,8 +157,6 @@ async def init_db():
                 'role': "TEXT NOT NULL DEFAULT 'user'",
                 'password': "TEXT NOT NULL DEFAULT ''",
             })
-            if 'password_hash' in columns:
-                await db.execute('ALTER TABLE users DROP COLUMN password_hash')
             await migrate_templates(db)
             await migrate_orders(db)
             await db.execute('PRAGMA user_version=1')
