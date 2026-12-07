@@ -118,7 +118,7 @@ async def update_order_details(
     )
 
 
-async def update_order_status(order_id: int, status: str, actor_user_id=None) -> bool:
+async def update_order_status(order_id: int, status: str) -> bool:
     if status == orders.CANCELLED:
         return await update_order(
             'UPDATE orders SET status=? WHERE id=? AND status NOT IN (?, ?)',
@@ -133,7 +133,7 @@ async def update_order_status(order_id: int, status: str, actor_user_id=None) ->
     raise ValueError('Недопустимый статус заказа.')
 
 
-async def offer_order_price(order_id: int, price_cents: int, actor_user_id=None) -> bool:
+async def offer_order_price(order_id: int, price_cents: int) -> bool:
     if type(price_cents) is not int or not 1 <= price_cents <= orders.MAX_PRICE_CENTS:
         raise ValueError(orders.PRICE_ERROR)
     return await update_order(
@@ -150,7 +150,7 @@ async def respond_to_order_price(user_id: int, order_id: int, price_cents: int, 
     )
 
 
-async def get_order_report(actor_user_id=None):
+async def get_order_report():
     rows = await select_rows(
         """SELECT id, order_no, status, price_cents, size, description, sole_idx, insole_idx, upper_idx
            FROM orders ORDER BY id DESC"""
