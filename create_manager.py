@@ -11,8 +11,7 @@ async def main():
     print('Создание менеджера TAPKI PLAZA')
     login = input('Логин менеджера: ').strip()
     if await select_rows('SELECT id FROM users WHERE login=?', (login,)):
-        await execute_sql("UPDATE users SET role='manager' WHERE login=?", (login,))
-        print(f'Пользователь {login} теперь менеджер. Пароль остался прежним.')
+        print(f'Пользователь {login} имеет роль УЖЕ user. Выберете другой логин')
     elif error := validate_login(login):
         print(error)
     else:
