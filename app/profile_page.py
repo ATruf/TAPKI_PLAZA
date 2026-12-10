@@ -19,6 +19,7 @@ from .db import (
     create_order,
     create_template,
     execute_sql,
+    respond_to_order_price,
     select_rows,
     update_order_details,
 )
@@ -187,6 +188,21 @@ def register_profile_page():
                     )
             order_dialog.open()
 
+        # Согласование цены или отмена заказа
+        async def answer_price(order_id, price_cents, agree):
+            if not session_valid(user_id):
+                return
+            try:
+                changed = await respond_to_order_price(user_id, order_id, price_cents, agree)
+            except aiosqlite.Error:
+                ui.notify('Не удалось сохранить ответ.', type='negative')
+                return
+            if changed:
+                ui.notify('Цена согласована.' if agree else 'Заказ отменён.', type='positive')
+            else:
+                ui.notify('Заказ уже изменён. Проверь его текущий статус.', type='warning')
+            await refresh_orders()
+
         # Список шаблонов с обновлением после сохранения или удаления
         @ui.refreshable
         async def show_templates():
@@ -221,6 +237,12 @@ def register_profile_page():
                                   on_click=partial(open_order, dict(row))).props('outline dense')
                     elif row['status'] == orders.ACCEPTED:
                         ui.label('Менеджер готовит предложение по цене.').classes('text-sm text-slate-500')
+                    # Действия пользователя при согласовании цены
+                    elif row['status'] == orders.AWAITING_APPROVAL and price is not None:
+                        with ui.row().classes('w-full gap-2'):
+                            ui.button('Согласен', icon='check', on_click=partial(answer_price, row['id'], price, True))
+                            ui.button('Отменить заказ', color='negative',
+                                      on_click=partial(answer_price, row['id'], price, False)).props('outline')
 
         # Обновление списка заказов
         async def refresh_orders(*, silent=False):
@@ -274,6 +296,8 @@ def register_profile_page():
                     ui.button('Обновить', icon='refresh', on_click=refresh_orders).props('flat')
                 show_orders([])
                 await refresh_orders()
+                # Автоматическое обновление заказов каждые 4 секунды
+                ui.timer(4, partial(refresh_orders, silent=True), immediate=False)
 
         # Окно оформления и изменения заказа
         order_dialog = ui.dialog()
