@@ -12,57 +12,15 @@ OUTSOLE_SCALE = (1.93, 1.0, 1.66)
 OUTSOLE_ROTATION = (-math.pi / 2, 0, 0)
 CAMERA_TARGET_Z = 0.7
 
-CAMERA_DEFAULT = {
-    'x': 6,
-    'y': -8,
-    'z': 7,
-    'look_at_x': 0,
-    'look_at_y': 0,
-    'look_at_z': CAMERA_TARGET_Z,
-    'up_x': 0,
-    'up_y': 0,
-    'up_z': 1,
-    'duration': 0.0,
-}
+def _camera(x, y, z, *, up=(0, 0, 1), duration=0.45):
+    return dict(x=x, y=y, z=z, look_at_x=0, look_at_y=0, look_at_z=CAMERA_TARGET_Z,
+                up_x=up[0], up_y=up[1], up_z=up[2], duration=duration)
 
-CAMERA_BOTTOM = {
-    'x': 0,
-    'y': 0,
-    'z': -8,
-    'look_at_x': 0,
-    'look_at_y': 0,
-    'look_at_z': CAMERA_TARGET_Z,
-    'up_x': 0,
-    'up_y': 1,
-    'up_z': 0,
-    'duration': 0.45,
-}
 
-CAMERA_SIDE = {
-    'x': 8,
-    'y': 0,
-    'z': CAMERA_TARGET_Z,
-    'look_at_x': 0,
-    'look_at_y': 0,
-    'look_at_z': CAMERA_TARGET_Z,
-    'up_x': 0,
-    'up_y': 0,
-    'up_z': 1,
-    'duration': 0.45,
-}
-
-CAMERA_TOP = {
-    'x': 0,
-    'y': 0,
-    'z': 8,
-    'look_at_x': 0,
-    'look_at_y': 0,
-    'look_at_z': CAMERA_TARGET_Z,
-    'up_x': 0,
-    'up_y': 1,
-    'up_z': 0,
-    'duration': 0.45,
-}
+CAMERA_DEFAULT = _camera(6, -8, 7, duration=0)
+CAMERA_BOTTOM = _camera(0, 0, -8, up=(0, 1, 0))
+CAMERA_SIDE = _camera(8, 0, CAMERA_TARGET_Z)
+CAMERA_TOP = _camera(0, 0, 8, up=(0, 1, 0))
 
 
 def _colored_url(
@@ -105,8 +63,8 @@ def register_constructor_page() -> None:
 
         def draw_slipper() -> None:
             scene.delete_objects()
-
             sole_idx = selected['sole_idx']
+            height = HEIGHTS[sole_idx]
             insole_style = 'macho' if selected['insole_idx'] == 1 else 'regular'
 
             sole_url = _colored_url(
@@ -127,17 +85,15 @@ def register_constructor_page() -> None:
                 scene.gltf(sole_url) \
                     .scale(*OUTSOLE_SCALE) \
                     .rotate(*OUTSOLE_ROTATION) \
-                    .move(z=HEIGHTS[sole_idx])
-                scene.gltf(insole_url).move(z=HEIGHTS[sole_idx])
-                scene.gltf(upper_url).move(z=HEIGHTS[sole_idx] + 0.1)
+                    .move(z=height)
+                scene.gltf(insole_url).move(z=height)
+                scene.gltf(upper_url).move(z=height + 0.1)
 
             for key, label in variant_labels.items():
                 label.set_text(PARTS[key][selected[key]])
 
         def recolor_value(key: str, color: str) -> None:
-            if not session_valid():
-                return
-            if not COLOR_RE.fullmatch(color or ''):
+            if not session_valid() or not COLOR_RE.fullmatch(color or ''):
                 return
 
             color = color.lower()
@@ -149,9 +105,6 @@ def register_constructor_page() -> None:
                 picker.set_value(color)
 
             draw_slipper()
-
-        def recolor_event(key: str, event) -> None:
-            recolor_value(key, event.value or '')
 
         async def change_part(key: str, step: int) -> None:
             if not session_valid():
@@ -304,7 +257,7 @@ def register_constructor_page() -> None:
                             'HEX-код цвета',
                             value=selected[key],
                             preview=False,
-                            on_change=lambda event, k=key: recolor_event(k, event),
+                            on_change=lambda event, k=key: recolor_value(k, event.value or ''),
                         ).classes('w-full')
 
                     ui.separator()
@@ -314,7 +267,6 @@ def register_constructor_page() -> None:
                         on_click=lambda: ui.navigate.to('/profile'),
                     ).classes('w-full')
 
-        # Вращаем камеру в браузере, чтобы не отправлять запрос на каждом кадре.
         draw_slipper()
         scene.move_camera(**CAMERA_DEFAULT)
         try:
@@ -323,6 +275,7 @@ def register_constructor_page() -> None:
             ui.notify('Браузер не смог открыть 3D-сцену.', type='warning')
             return
 
+        # Вращение выполняется в браузере без запросов к серверу на каждом кадре.
         rotation_js = r'''
         (() => {
             const sceneElement = getElement(__SCENE_ID__);
@@ -361,9 +314,6 @@ def register_constructor_page() -> None:
                 direction: null,
                 frame: 0,
                 lastTime: 0,
-                handlers: [],
-                stop: null,
-                cleanup: null,
             };
 
             const stop = () => {
@@ -373,11 +323,6 @@ def register_constructor_page() -> None:
                 state.frame = 0;
             };
             state.stop = stop;
-
-            const rotateVector = (vector, axis, angle) => {
-                vector.applyAxisAngle(axis, angle);
-                return vector;
-            };
 
             const tick = (time) => {
                 if (!state.direction) {
@@ -405,13 +350,13 @@ def register_constructor_page() -> None:
                     const radius = offset.length();
 
                     if (radius > 0.001) {
-                        const speed = 1.15; // radians per second
+                        const speed = 1.15; // Радиан в секунду.
 
                         if (state.direction === 'left' || state.direction === 'right') {
                             const worldUp = camera.up.clone().set(0, 0, 1);
                             const angle = (state.direction === 'right' ? 1 : -1) * speed * dt;
-                            rotateVector(offset, worldUp, angle);
-                            rotateVector(camera.up, worldUp, angle).normalize();
+                            offset.applyAxisAngle(worldUp, angle);
+                            camera.up.applyAxisAngle(worldUp, angle).normalize();
                         } else {
                             const polar = Math.acos(Math.max(-1, Math.min(1, offset.z / radius)));
                             const requestedDelta = (state.direction === 'up' ? -1 : 1) * speed * dt;
@@ -421,8 +366,8 @@ def register_constructor_page() -> None:
                             if (Math.abs(angle) > 0.000001) {
                                 const forward = target.clone().sub(camera.position).normalize();
                                 const rightAxis = forward.cross(camera.up.clone()).normalize();
-                                rotateVector(offset, rightAxis, angle);
-                                rotateVector(camera.up, rightAxis, angle).normalize();
+                                offset.applyAxisAngle(rightAxis, angle);
+                                camera.up.applyAxisAngle(rightAxis, angle).normalize();
                             }
                         }
 
@@ -445,34 +390,24 @@ def register_constructor_page() -> None:
                 if (!state.frame) state.frame = requestAnimationFrame(tick);
             };
 
-            const stopHandler = () => stop();
+            const listeners = new AbortController();
+            const options = {signal: listeners.signal};
+            for (const [direction, element] of Object.entries(buttons)) {
+                if (!element) continue;
+                element.addEventListener('pointerdown', start(direction, element), {...options, passive: false});
+                for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+                    element.addEventListener(name, stop, options);
+                }
+            }
 
-            Object.entries(buttons).forEach(([direction, element]) => {
-                if (!element) return;
-                const onDown = start(direction, element);
-                element.addEventListener('pointerdown', onDown, {passive: false});
-                element.addEventListener('pointerup', stopHandler);
-                element.addEventListener('pointercancel', stopHandler);
-                element.addEventListener('lostpointercapture', stopHandler);
-                state.handlers.push([element, 'pointerdown', onDown]);
-                state.handlers.push([element, 'pointerup', stopHandler]);
-                state.handlers.push([element, 'pointercancel', stopHandler]);
-                state.handlers.push([element, 'lostpointercapture', stopHandler]);
-            });
-
-            window.addEventListener('pointerup', stopHandler);
-            window.addEventListener('pointercancel', stopHandler);
-            window.addEventListener('blur', stopHandler);
+            for (const name of ['pointerup', 'pointercancel', 'blur']) {
+                window.addEventListener(name, stop, options);
+            }
 
             state.cleanup = () => {
                 stop();
                 sceneElement.create_controls = createControls;
-                state.handlers.forEach(([element, eventName, handler]) => {
-                    element.removeEventListener(eventName, handler);
-                });
-                window.removeEventListener('pointerup', stopHandler);
-                window.removeEventListener('pointercancel', stopHandler);
-                window.removeEventListener('blur', stopHandler);
+                listeners.abort();
             };
 
             window[key] = state;
@@ -489,5 +424,3 @@ def register_constructor_page() -> None:
         for placeholder, value in replacements.items():
             rotation_js = rotation_js.replace(placeholder, value)
         ui.run_javascript(rotation_js)
-
-
