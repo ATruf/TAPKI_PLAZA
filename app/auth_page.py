@@ -17,12 +17,15 @@ from .validation import (
 def register_auth_page():
     @ui.page('/login', title='TAPKI PLAZA — вход')
     async def login_page():
+        # Проверяем, вошел ли пользователь в аккаунт
         user = await current_user()
         if user:
             return RedirectResponse('/manager' if user['role'] == 'manager' else '/')
 
+        # Защита от повторного входа
         authenticating = False
 
+        # Вход или создание аккаунта
         async def authenticate(login, password, register):
             if register:
                 try:
@@ -42,10 +45,12 @@ def register_auth_page():
                     return
                 user_id, role = rows[0]
 
+            # Запоминаем пользователя
             app.storage.user.clear()
             app.storage.user['user_id'] = user_id
             ui.navigate.to('/manager' if role == 'manager' else '/')
 
+        # Форма авторизации
         def auth_form(register):
             async def submit():
                 nonlocal authenticating
@@ -53,6 +58,7 @@ def register_auth_page():
                     return
                 login = (login_input.value or '').strip()
                 password = password_input.value or ''
+                # Проверка данных при регистрации
                 if register:
                     error = validate_login(login) or validate_password(password)
                     if error is None:
@@ -68,6 +74,7 @@ def register_auth_page():
                     ui.notify(error, type='warning')
                     return
 
+                # Блокируем кнопку до завершения входа или регистрации
                 authenticating = True
                 submit_button.disable()
                 try:
@@ -78,6 +85,7 @@ def register_auth_page():
                     authenticating = False
                     submit_button.enable()
 
+            # Поля для ввода данных
             with ui.column().classes('w-full gap-3'):
                 login_input = ui.input('Логин').classes('w-full').props('outlined autocomplete=username')
                 autocomplete = 'new-password' if register else 'current-password'
@@ -100,8 +108,13 @@ def register_auth_page():
                 ).classes('w-full')
 
         with ui.element('div').classes('auth-screen w-full min-h-screen flex items-center justify-center p-4'):
+            # Фон страницы
+            with ui.element('div').classes('auth-marquee'):
+                for _ in range(24):
+                    ui.label('TAPKI PLAZA  ·  ' * 16).classes('marquee-line')
             with ui.card().classes('auth-card w-full max-w-md p-6 sm:p-8 gap-4'):
                 ui.label('TAPKI PLAZA').classes('text-2xl sm:text-3xl font-black tracking-tight')
+                # Вкладки входа и регистрации
                 with ui.tabs().props('align=justify').classes('w-full') as tabs:
                     login_tab = ui.tab('login', label='Вход')
                     register_tab = ui.tab('register', label='Регистрация')
