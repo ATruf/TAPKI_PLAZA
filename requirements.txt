@@ -1,0 +1,2 @@
+nicegui==3.19.0
+aiosqlite==0.22.1

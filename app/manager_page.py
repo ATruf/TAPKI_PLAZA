@@ -194,12 +194,12 @@ def register_manager_page():
             with ui.card().classes('w-full shadow-none bg-slate-50 p-4 gap-1'):
                 ui.label('Средняя цена заказа').classes('text-sm text-slate-600')
                 if average is None:
-                    ui.label('Пока нет согласованных цен.').classes('font-semibold')
+                    ui.label('Пока нет завершённых заказов с ценой.').classes('font-semibold')
                 else:
                     ui.label(orders.format_price(average)).classes('text-2xl font-bold')
-                    ui.label(f"По {report['priced_count']} заказам с согласованной ценой (без отменённых).").classes('text-sm text-slate-600')
+                    ui.label(f"По {report['priced_count']} завершённым заказам с ценой.").classes('text-sm text-slate-600')
             ui.label('Популярность деталей').classes('text-lg font-bold')
-            ui.label('Количество заказов по вариантам деталей. Отменённые заказы исключены.').classes(
+            ui.label('Количество завершённых заказов по вариантам деталей.').classes(
                 'text-sm text-slate-600',
             )
             labels = []
