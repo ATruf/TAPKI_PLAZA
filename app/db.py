@@ -150,14 +150,17 @@ async def update_order_details(  # меняем размер и адрес но�
     )
 
 
-async def update_order_status(order_id: int, status: str, actor_user_id: int):  # меняем статус заказа по общему ID
-    if status == orders.CANCELLED:  # отмену обрабатываем отдельно
+async def update_order_status(order_id: int, status: str, actor_user_id: int):
+    # Менеджер может отменить любой заказ, кроме завершённого или уже отменённого.
+    if status == orders.CANCELLED:
         return await execute_update(
             """UPDATE orders SET status=? WHERE id=? AND status NOT IN (?, ?)
                AND EXISTS (SELECT 1 FROM users WHERE id=? AND role='manager')""",
             (status, order_id, orders.COMPLETED, orders.CANCELLED, actor_user_id),
-        )  # завершённый или уже отменённый заказ пропускаем
-    for old_status, new_status in orders.MANAGER_NEXT_STATUS.items():  # перебираем пары текущего и следующего статусов
+        )
+
+    # Для смены статуса у заказа должен быть предыдущий статус из правил.
+    for old_status, new_status in orders.MANAGER_NEXT_STATUS.items():
         if new_status == status:
             return await execute_update(
                 """UPDATE orders SET status=? WHERE id=? AND status=?
@@ -167,9 +170,11 @@ async def update_order_status(order_id: int, status: str, actor_user_id: int):  
     return 0
 
 
-async def offer_order_price(order_id: int, price_cents: int, actor_user_id: int):  # записываем цену в копейках и переводим заказ на согласование
+async def offer_order_price(order_id: int, price_cents: int, actor_user_id: int):
+    # Цена хранится в копейках и должна быть целым числом в допустимых пределах.
     if type(price_cents) is not int or not 1 <= price_cents <= orders.MAX_PRICE_CENTS:
         raise ValueError(orders.PRICE_ERROR)
+    # Менеджер может предложить цену один раз, пока заказ в статусе «Принят».
     return await execute_update(
         """UPDATE orders SET price_cents=?, status=? WHERE id=? AND status=? AND price_cents IS NULL
            AND EXISTS (SELECT 1 FROM users WHERE id=? AND role='manager')""",
@@ -186,15 +191,21 @@ async def respond_to_order_price(user_id: int, order_id: int, price_cents: int, 
 
 
 async def get_order_report(actor_user_id: int):
-    # LEFT JOIN возвращает строку менеджера даже тогда, когда заказов ещё нет.
-    rows = await select_rows(
-        """SELECT o.id, o.order_no, o.status, o.price_cents, o.size,
-                  o.description, o.sole_idx, o.insole_idx, o.upper_idx
-           FROM users AS manager LEFT JOIN orders AS o ON 1=1
-           WHERE manager.id=? AND manager.role='manager'
-           ORDER BY o.id DESC""",
+    # Сначала проверяем роль, чтобы отличить отказ в доступе от пустого отчёта.
+    manager = await select_rows(
+        "SELECT id FROM users WHERE id=? AND role='manager'",
         (actor_user_id,),
     )
-    if not rows:
+    if not manager:
         raise PermissionError('Статистика доступна только менеджеру.')
-    return build_report([row for row in rows if row['id'] is not None])
+
+    # Проверяем роль и при чтении заказов: она могла измениться между запросами.
+    rows = await select_rows(
+        """SELECT id, order_no, status, price_cents, size,
+                  description, sole_idx, insole_idx, upper_idx
+           FROM orders
+           WHERE EXISTS (SELECT 1 FROM users WHERE id=? AND role='manager')
+           ORDER BY id DESC""",
+        (actor_user_id,),
+    )
+    return build_report(rows)
