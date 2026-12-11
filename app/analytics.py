@@ -131,8 +131,9 @@ def build_report(rows):
 
     return {
         'details': details,
-        'total': len(details),
+        'total': len(rows),
         'completed_count': len(details),
+        'cancelled_count': sum(row['status'] == orders.CANCELLED for row in rows),
         'priced_count': len(prices),
         'average': average,
         'popularity': popularity,
