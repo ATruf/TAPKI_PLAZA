@@ -25,9 +25,23 @@ ACTION_LABELS = {
     orders.SHIPPED: 'Отметить отправленным',
     orders.COMPLETED: 'Завершить заказ',
 }
+ALL_STATUSES = 'all'
+ORDER_REFRESH_SECONDS = 4
+
+# Присоединяем логин покупателя к заказу. Запрос доступен только менеджеру.
+MANAGER_ORDERS_SQL = '''
+    SELECT o.id, o.order_no, o.description, o.size, o.address, o.country,
+           o.city, o.street, o.house, o.apartment, o.status, o.price_cents, u.login
+    FROM orders o
+    JOIN users u ON u.id = o.user_id
+    WHERE EXISTS (SELECT 1 FROM users WHERE id = ? AND role = 'manager')
+    ORDER BY o.id DESC
+'''
 
 
+# Подключает кабинет менеджера по адресу /manager.
 def register_manager_page():
+    # Проверяет роль пользователя и строит страницу заказов.
     @ui.page('/manager', title='TAPKI PLAZA — менеджер')
     async def manager_page():
         user = await current_user()
@@ -37,20 +51,24 @@ def register_manager_page():
             return RedirectResponse('/')
 
         user_id = user['id']
-        order_rows = None
+        loaded_orders = None
         orders_lock = Lock()
         quote_saving = False
+        price_order_id = None
 
+        # Проверяет, что страницей всё ещё пользуется тот же менеджер.
         def session_valid():
             if app.storage.user.get('user_id') != user_id:
                 ui.navigate.to('/login')
                 return False
             return True
 
+        # Завершает сессию менеджера и открывает страницу входа.
         def logout():
             app.storage.user.clear()
             ui.navigate.to('/login')
 
+        # Передаёт новый статус в базу и обновляет список заказов.
         async def change_status(order_id, status):
             if not session_valid():
                 return
@@ -65,53 +83,54 @@ def register_manager_page():
                 ui.notify('Заказ уже изменён. Проверь его текущий статус.', type='warning')
             await refresh_orders()
 
+        # Открывает пустую форму цены для выбранного заказа.
         def open_price(row):
+            nonlocal price_order_id
             if not session_valid() or quote_saving:
                 return
-
-            async def save_price():
-                nonlocal quote_saving
-                if not session_valid() or quote_saving:
-                    return
-                try:
-                    price = orders.parse_price(price_input.value)
-                except ValueError as error:
-                    ui.notify(str(error), type='warning')
-                    return
-                quote_saving = True
-                send_price_button.disable()
-                try:
-                    changed = await offer_order_price(row['id'], price, user_id)
-                    price_dialog.close()
-                    if changed:
-                        ui.notify('Цена отправлена покупателю.', type='positive')
-                    else:
-                        ui.notify('Заказ уже изменён. Проверь его текущий статус.', type='warning')
-                    await refresh_orders()
-                except aiosqlite.Error:
-                    ui.notify('Не удалось отправить цену.', type='negative')
-                finally:
-                    quote_saving = False
-                    send_price_button.enable()
-
-            price_dialog.clear()
-            with price_dialog, ui.card().classes('w-full max-w-md p-5 gap-4'):
-                ui.label('Назначить цену').classes('text-xl font-bold')
-                ui.label(f"{row['login']} · заказ №{row['order_no']}").classes('text-sm text-slate-600 break-all')
-                price_input = ui.input('Цена, ₽', placeholder='Например, 2500,50').classes('w-full').props(
-                    'outlined inputmode=decimal',
-                )
-                price_input.on('keydown.enter', save_price)
-                with ui.row().classes('w-full justify-end'):
-                    ui.button('Закрыть', on_click=price_dialog.close).props('flat')
-                    send_price_button = ui.button('Отправить цену', on_click=save_price)
+            price_order_id = row['id']
+            price_title.set_text(f"{row['login']} · заказ №{row['order_no']}")
+            price_input.set_value('')
             price_dialog.open()
 
+        # Проверяет введённую цену и отправляет предложение покупателю.
+        async def save_price():
+            nonlocal quote_saving
+            if not session_valid() or quote_saving or price_order_id is None:
+                return
+            try:
+                price = orders.parse_price(price_input.value)
+            except ValueError as error:
+                ui.notify(str(error), type='warning')
+                return
+
+            # Пока база записывает цену, повторный клик игнорируется.
+            quote_saving = True
+            send_price_button.disable()
+            try:
+                changed = await offer_order_price(price_order_id, price, user_id)
+                price_dialog.close()
+                if changed:
+                    ui.notify('Цена отправлена покупателю.', type='positive')
+                else:
+                    ui.notify('Заказ уже изменён. Проверь его текущий статус.', type='warning')
+                await refresh_orders()
+            except aiosqlite.Error:
+                ui.notify('Не удалось отправить цену.', type='negative')
+            finally:
+                quote_saving = False
+                send_price_button.enable()
+
+        # Показывает карточки заказов и доступные для каждого статуса кнопки.
         @ui.refreshable
         def show_orders(rows, status):
-            visible_rows = [row for row in rows if status == 'all' or row['status'] == status]
+            visible_rows = rows
+            if status != ALL_STATUSES:
+                visible_rows = [row for row in rows if row['status'] == status]
             if not visible_rows:
-                message = 'Заказов с таким статусом нет.' if rows else 'Пока заказов нет.'
+                message = 'Пока заказов нет.'
+                if rows:
+                    message = 'Заказов с таким статусом нет.'
                 ui.label(message).classes('text-slate-500')
                 return
             ui.label(f'Показано заказов: {len(visible_rows)} из {len(rows)}').classes('text-sm text-slate-500')
@@ -127,46 +146,50 @@ def register_manager_page():
                     ui.label(f"Адрес: {format_order_address(row)}").classes('break-words')
                     if row['price_cents'] is not None:
                         ui.label(f"Цена: {orders.format_price(row['price_cents'])}").classes('font-semibold')
-                    if order_status not in (orders.COMPLETED, orders.CANCELLED):
-                        with ui.row().classes('w-full gap-2'):
-                            if order_status == orders.ACCEPTED:
-                                ui.button('Назначить цену', icon='sell', on_click=partial(open_price, row))
-                            elif next_status := orders.MANAGER_NEXT_STATUS.get(order_status):
-                                ui.button(
-                                    ACTION_LABELS.get(next_status, next_status),
-                                    on_click=partial(change_status, order_id, next_status),
-                                )
+                    if order_status in (orders.COMPLETED, orders.CANCELLED):
+                        continue
+                    next_status = orders.MANAGER_NEXT_STATUS.get(order_status)
+                    with ui.row().classes('w-full gap-2'):
+                        if order_status == orders.ACCEPTED:
+                            ui.button('Назначить цену', icon='sell', on_click=partial(open_price, row))
+                        elif next_status:
                             ui.button(
-                                'Отменить заказ', color='negative',
-                                on_click=partial(change_status, order_id, orders.CANCELLED),
-                            ).props('outline')
+                                ACTION_LABELS.get(next_status, next_status),
+                                on_click=partial(change_status, order_id, next_status),
+                            )
+                        ui.button(
+                            'Отменить заказ', color='negative',
+                            on_click=partial(change_status, order_id, orders.CANCELLED),
+                        ).props('outline')
 
+        # Фильтрует уже загруженные заказы по выбранному статусу.
         async def apply_filter():
-            if session_valid() and order_rows is not None:
-                await show_orders.refresh(order_rows, status_filter.value)
+            if session_valid() and loaded_orders is not None:
+                await show_orders.refresh(loaded_orders, status_filter.value)
 
+        # Загружает заказы из базы и обновляет карточки, если список изменился.
         async def refresh_orders(*, silent=False):
-            nonlocal order_rows
+            nonlocal loaded_orders
             if not session_valid():
                 return
+            # Таймер и кнопка «Обновить» могут сработать одновременно.
             async with orders_lock:
                 try:
-                    rows = await select_rows('''SELECT o.id, o.order_no, o.description, o.size, o.address, o.country,
-                        o.city, o.street, o.house, o.apartment, o.status, o.price_cents, u.login
-                        FROM orders o JOIN users u ON u.id=o.user_id
-                        WHERE EXISTS (SELECT 1 FROM users WHERE id=? AND role='manager')
-                        ORDER BY o.id DESC''', (user_id,))
+                    rows = await select_rows(MANAGER_ORDERS_SQL, (user_id,))
                 except aiosqlite.Error:
                     if not silent:
                         ui.notify('Не удалось загрузить заказы.', type='negative')
                     return
-                if rows != order_rows and session_valid():
-                    order_rows = rows
-                    await show_orders.refresh(rows, status_filter.value)
+                if rows == loaded_orders or not session_valid():
+                    return
+                loaded_orders = rows
+                await show_orders.refresh(loaded_orders, status_filter.value)
 
+        # Рисует среднюю цену и график популярности деталей по данным отчёта.
         @ui.refreshable
         def show_analytics(report):
-            average, popularity = report['average'], report['popularity']
+            average = report['average']
+            popularity = report['popularity']
             ui.label(f"Всего заказов: {report['total']} · завершено: {report['completed_count']} · отменено: {report['cancelled_count']}").classes('text-sm text-slate-600')
             with ui.card().classes('w-full shadow-none bg-slate-50 p-4 gap-1'):
                 ui.label('Средняя цена заказа').classes('text-sm text-slate-600')
@@ -179,40 +202,42 @@ def register_manager_page():
             ui.label('Количество заказов по вариантам деталей. Отменённые заказы исключены.').classes(
                 'text-sm text-slate-600',
             )
-            counts = [count for _, count in popularity]
+            labels = []
+            counts = []
+            for label, count in popularity:
+                labels.append(label)
+                counts.append(count)
             if not any(counts):
                 ui.label('Пока нет данных о деталях в заказах.').classes('text-slate-500')
                 return
+            chart_height = max(340, 32 * len(popularity) + 60)
             with ui.element('div').classes('w-full overflow-x-auto'):
                 ui.echart({
                     'animation': False,
                     'grid': {'top': 6, 'left': 12, 'right': 44, 'bottom': 18, 'containLabel': True},
                     'xAxis': {'type': 'value', 'minInterval': 1},
-                    'yAxis': {'type': 'category', 'inverse': True, 'data': [label for label, _ in popularity]},
+                    'yAxis': {'type': 'category', 'inverse': True, 'data': labels},
                     'tooltip': {'trigger': 'axis', 'axisPointer': {'type': 'shadow'}},
                     'series': [{
                         'name': 'Заказов', 'type': 'bar', 'data': counts,
                         'itemStyle': {'color': '#0f766e', 'borderRadius': [0, 4, 4, 0]},
                         'barMaxWidth': 21, 'label': {'show': True, 'position': 'right'},
                     }],
-                }).classes('w-full min-w-[510px]').style(f'height: {max(340, 32 * len(popularity) + 60)}px')
+                }).classes('w-full min-w-[510px]').style(f'height: {chart_height}px')
 
-        async def load_report():
+        # Загружает отчёт и открывает окно аналитики или скачивает CSV.
+        async def show_report(*, download=False):
             if not session_valid():
-                return None
+                return
             try:
                 report = await get_order_report(user_id)
             except PermissionError:
                 ui.navigate.to('/login')
-                return None
+                return
             except aiosqlite.Error:
                 ui.notify('Не удалось загрузить статистику.', type='negative')
-                return None
-            return report if session_valid() else None
-
-        async def show_report(*, download=False):
-            report = await load_report()
-            if report is None:
+                return
+            if not session_valid():
                 return
             await show_analytics.refresh(report)
             if download:
@@ -231,16 +256,25 @@ def register_manager_page():
                 ui.label('Заказы').classes('text-3xl font-bold text-slate-900')
                 ui.button('Аналитика', icon='bar_chart', on_click=show_report).props('outline')
             with ui.row().classes('w-full items-center justify-between gap-3'):
+                filter_options = {ALL_STATUSES: 'Все статусы'}
+                for status in orders.STATUSES:
+                    filter_options[status] = status
                 status_filter = ui.select(
-                    {'all': 'Все статусы', **{status: status for status in orders.STATUSES}},
-                    value='all', label='Статус заказа', on_change=apply_filter,
+                    filter_options, value=ALL_STATUSES, label='Статус заказа', on_change=apply_filter,
                 ).classes('w-full sm:w-80').props('outlined dense')
                 ui.button('Обновить', icon='refresh', on_click=refresh_orders).props('flat')
-            show_orders([], 'all')
-            await refresh_orders()
-            ui.timer(4, partial(refresh_orders, silent=True), immediate=False)
+            show_orders([], ALL_STATUSES)
 
-        price_dialog = ui.dialog()
+        with ui.dialog() as price_dialog, ui.card().classes('w-full max-w-md p-5 gap-4'):
+            ui.label('Назначить цену').classes('text-xl font-bold')
+            price_title = ui.label().classes('text-sm text-slate-600 break-all')
+            price_input = ui.input('Цена, ₽', placeholder='Например, 2500,50').classes('w-full').props(
+                'outlined inputmode=decimal',
+            )
+            price_input.on('keydown.enter', save_price)
+            with ui.row().classes('w-full justify-end'):
+                ui.button('Закрыть', on_click=price_dialog.close).props('flat')
+                send_price_button = ui.button('Отправить цену', on_click=save_price)
 
         with ui.dialog() as analytics_dialog, ui.card().classes('p-5 gap-3').style(
             'width: min(48rem, calc(100vw - 48px)); max-width: none',
@@ -250,3 +284,6 @@ def register_manager_page():
                 ui.button('Закрыть', icon='close', on_click=analytics_dialog.close).props('flat')
             ui.button('Выгрузить статистику (CSV)', icon='download', on_click=partial(show_report, download=True)).props('outline')
             show_analytics({'average': None, 'popularity': [], 'total': 0, 'completed_count': 0, 'cancelled_count': 0, 'priced_count': 0})
+
+        await refresh_orders()
+        ui.timer(ORDER_REFRESH_SECONDS, partial(refresh_orders, silent=True), immediate=False)

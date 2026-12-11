@@ -1,4 +1,5 @@
 import math
+from functools import partial
 
 from fastapi.responses import RedirectResponse
 from nicegui import app, ui
@@ -8,13 +9,21 @@ from .config import ASSETS, HEIGHTS, PARTS
 from .glb_color import make_color_variant
 
 
+# Эти коэффициенты подгоняют размер импортированной подошвы под стельку.
 OUTSOLE_SCALE = (1.93, 1.0, 1.66)
+# Поворачиваем подошву на 90 градусов вокруг X, чтобы уложить её на сцену.
 OUTSOLE_ROTATION = (-math.pi / 2, 0, 0)
+UPPER_OFFSET_Z = 0.1
 CAMERA_TARGET_Z = 0.7
 
+
+# Собирает настройки одного ракурса камеры.
 def _camera(x, y, z, *, up=(0, 0, 1), duration=0.45):
-    return dict(x=x, y=y, z=z, look_at_x=0, look_at_y=0, look_at_z=CAMERA_TARGET_Z,
-                up_x=up[0], up_y=up[1], up_z=up[2], duration=duration)
+    up_x, up_y, up_z = up
+    return dict(
+        x=x, y=y, z=z, look_at_x=0, look_at_y=0, look_at_z=CAMERA_TARGET_Z,
+        up_x=up_x, up_y=up_y, up_z=up_z, duration=duration,
+    )
 
 
 CAMERA_DEFAULT = _camera(6, -8, 7, duration=0)
@@ -23,23 +32,57 @@ CAMERA_SIDE = _camera(8, 0, CAMERA_TARGET_Z)
 CAMERA_TOP = _camera(0, 0, 8, up=(0, 1, 0))
 
 
+# Возвращает адрес модели нужного цвета для браузера.
 def _colored_url(
-    asset_name: str,
-    color: str,
-    *,
-    preserve_contrast: bool = False,
+    asset_name: str, color: str, *, preserve_contrast: bool = False,
 ) -> str:
-    source = ASSETS / asset_name
-    target = make_color_variant(
-        source,
-        color,
-        ASSETS / 'generated',
+    original_model = ASSETS / asset_name
+    color_cache = ASSETS / 'generated'
+    colored_model = make_color_variant(
+        original_model, color, color_cache,
         preserve_contrast=preserve_contrast,
     )
-    return '/parts/generated/' + target.name
+    return '/parts/generated/' + colored_model.name
 
 
+# Собирает тапок на сцене из выбранных подошвы, стельки и верха.
+def draw_slipper(scene, design):
+    scene.delete_objects()
+    sole_number = design['sole_idx']
+    upper_number = design['upper_idx']
+    sole_height = HEIGHTS[sole_number]
+    insole_style = 'regular'
+    if design['insole_idx'] == 1:
+        insole_style = 'macho'
+
+    sole_url = _colored_url(
+        f'outsole_{sole_number}.glb', design['sole_color'], preserve_contrast=True,
+    )
+    insole_url = _colored_url(f'insole_{insole_style}.glb', design['bed_color'])
+    upper_url = _colored_url(f'upper_{upper_number}.glb', design['upper_color'])
+
+    with scene:
+        sole = scene.gltf(sole_url)
+        sole.scale(*OUTSOLE_SCALE)
+        sole.rotate(*OUTSOLE_ROTATION)
+        sole.move(z=sole_height)
+
+        # Стелька лежит на подошве, верх крепится чуть выше.
+        scene.gltf(insole_url).move(z=sole_height)
+        scene.gltf(upper_url).move(z=sole_height + UPPER_OFFSET_Z)
+
+
+# Создаёт стрелку, которую можно удерживать для поворота камеры.
+def rotation_button(icon: str, direction: str):
+    button = ui.button(icon=icon).props('round outline color=primary')
+    button.style('touch-action:none;user-select:none;-webkit-user-select:none')
+    button.tooltip(f'Удерживай для вращения {direction}')
+    return button
+
+
+# Подключает конструктор по адресу /.
 def register_constructor_page() -> None:
+    # Проверяет вход и строит страницу с 3D-сценой и кнопками.
     @ui.page('/', title='TAPKI PLAZA')
     async def main_page():
         user = await current_user()
@@ -55,65 +98,45 @@ def register_constructor_page() -> None:
         pickers = {}
         variant_labels = {}
 
+        # Отправляет на вход, если сессия сменилась после открытия страницы.
         def session_valid() -> bool:
             if app.storage.user.get('user_id') != user_id:
                 ui.navigate.to('/login')
                 return False
             return True
 
-        def draw_slipper() -> None:
-            scene.delete_objects()
-            sole_idx = selected['sole_idx']
-            height = HEIGHTS[sole_idx]
-            insole_style = 'macho' if selected['insole_idx'] == 1 else 'regular'
-
-            sole_url = _colored_url(
-                f'outsole_{sole_idx}.glb',
-                selected['sole_color'],
-                preserve_contrast=True,
-            )
-            insole_url = _colored_url(
-                f'insole_{insole_style}.glb',
-                selected['bed_color'],
-            )
-            upper_url = _colored_url(
-                f'upper_{selected["upper_idx"]}.glb',
-                selected['upper_color'],
-            )
-
-            with scene:
-                scene.gltf(sole_url) \
-                    .scale(*OUTSOLE_SCALE) \
-                    .rotate(*OUTSOLE_ROTATION) \
-                    .move(z=height)
-                scene.gltf(insole_url).move(z=height)
-                scene.gltf(upper_url).move(z=height + 0.1)
-
-            for key, label in variant_labels.items():
-                label.set_text(PARTS[key][selected[key]])
-
-        def recolor_value(key: str, color: str) -> None:
-            if not session_valid() or not COLOR_RE.fullmatch(color or ''):
+        # Проверяет новый цвет, сохраняет его в черновике и обновляет 3D-сцену.
+        def change_color(color_key: str, event) -> None:
+            if not session_valid():
                 return
-
+            color = event.value or ''
+            if not COLOR_RE.fullmatch(color):
+                return
             color = color.lower()
-            selected[key] = color
+            selected[color_key] = color
             set_draft_design(selected, user_id)
 
-            picker = pickers.get(key)
+            picker = pickers.get(color_key)
             if picker is not None and picker.value != color:
                 picker.set_value(color)
 
-            draw_slipper()
+            draw_slipper(scene, selected)
 
-        async def change_part(key: str, step: int) -> None:
+        # Переключает вариант одной детали и обновляет модель и подпись.
+        def change_part(part_key: str, step: int) -> None:
             if not session_valid():
                 return
 
-            selected[key] = (selected[key] + step) % len(PARTS[key])
+            variants = PARTS[part_key]
+            current_index = selected[part_key]
+            # Остаток от деления замыкает список вариантов в обе стороны.
+            next_index = (current_index + step) % len(variants)
+            selected[part_key] = next_index
             set_draft_design(selected, user_id)
-            draw_slipper()
+            draw_slipper(scene, selected)
+            variant_labels[part_key].set_text(variants[next_index])
 
+        # Останавливает ручное вращение и ставит камеру в выбранный ракурс.
         def set_camera_view(camera: dict) -> None:
             if not session_valid():
                 return
@@ -126,7 +149,8 @@ def register_constructor_page() -> None:
 
             scene.move_camera(**camera)
 
-        async def logout() -> None:
+        # Завершает сессию и открывает страницу входа.
+        def logout() -> None:
             app.storage.user.clear()
             ui.navigate.to('/login')
 
@@ -159,7 +183,7 @@ def register_constructor_page() -> None:
                 with ui.card().classes(
                     'xl:col-span-8 w-full min-w-0 p-3 sm:p-4 gap-3 overflow-hidden'
                 ):
-                    with ui.scene(
+                    scene = ui.scene(
                         width=940,
                         height=560,
                         grid=False,
@@ -171,54 +195,32 @@ def register_constructor_page() -> None:
                         'w-full rounded-xl overflow-hidden'
                     ).style(
                         'width:100%;max-width:100%;height:clamp(320px,52vh,560px)'
-                    ) as scene:
-                        pass
+                    )
 
                     ui.label(
                         'Удерживай стрелку для вращения · Колёсико мыши — приближение'
                     ).classes('text-sm text-slate-500')
 
-                    with ui.row().classes(
-                        'w-full items-center justify-center gap-2 flex-wrap'
-                    ):
-                        ui.button(
-                            'Вид снизу',
-                            on_click=lambda: set_camera_view(CAMERA_BOTTOM),
-                        ).props('outline rounded color=primary')
-                        ui.button(
-                            'Вид сбоку',
-                            on_click=lambda: set_camera_view(CAMERA_SIDE),
-                        ).props('outline rounded color=primary')
-                        ui.button(
-                            'Вид сверху',
-                            on_click=lambda: set_camera_view(CAMERA_TOP),
-                        ).props('outline rounded color=primary')
+                    with ui.row().classes('w-full items-center justify-center gap-2 flex-wrap'):
+                        for title, camera in (
+                            ('Вид снизу', CAMERA_BOTTOM),
+                            ('Вид сбоку', CAMERA_SIDE),
+                            ('Вид сверху', CAMERA_TOP),
+                        ):
+                            ui.button(title, on_click=partial(set_camera_view, camera)).props(
+                                'outline rounded color=primary'
+                            )
 
                     ui.label('Поворот ракурса').classes(
                         'w-full text-center text-sm font-semibold text-slate-600'
                     )
 
                     with ui.column().classes('w-full items-center gap-1'):
-                        rotate_up = ui.button(icon='arrow_upward').props(
-                            'round outline color=primary'
-                        ).style('touch-action:none;user-select:none;-webkit-user-select:none')
-
+                        rotate_up = rotation_button('arrow_upward', 'вверх')
                         with ui.row().classes('items-center justify-center gap-2'):
-                            rotate_left = ui.button(icon='arrow_back').props(
-                                'round outline color=primary'
-                            ).style('touch-action:none;user-select:none;-webkit-user-select:none')
-                            rotate_down = ui.button(icon='arrow_downward').props(
-                                'round outline color=primary'
-                            ).style('touch-action:none;user-select:none;-webkit-user-select:none')
-                            rotate_right = ui.button(icon='arrow_forward').props(
-                                'round outline color=primary'
-                            ).style('touch-action:none;user-select:none;-webkit-user-select:none')
-
-                    rotate_up.tooltip('Удерживай для вращения вверх')
-                    rotate_down.tooltip('Удерживай для вращения вниз')
-                    rotate_left.tooltip('Удерживай для вращения влево')
-                    rotate_right.tooltip('Удерживай для вращения вправо')
-
+                            rotate_left = rotation_button('arrow_back', 'влево')
+                            rotate_down = rotation_button('arrow_downward', 'вниз')
+                            rotate_right = rotation_button('arrow_forward', 'вправо')
 
                 with ui.card().classes(
                     'xl:col-span-4 w-full min-w-0 p-4 sm:p-5 gap-4'
@@ -233,7 +235,7 @@ def register_constructor_page() -> None:
                         with ui.row().classes('w-full items-center no-wrap gap-2'):
                             ui.button(
                                 '◀',
-                                on_click=lambda k=key: change_part(k, -1),
+                                on_click=partial(change_part, key, -1),
                             ).props('flat dense')
 
                             variant_labels[key] = ui.label(
@@ -242,7 +244,7 @@ def register_constructor_page() -> None:
 
                             ui.button(
                                 '▶',
-                                on_click=lambda k=key: change_part(k, 1),
+                                on_click=partial(change_part, key, 1),
                             ).props('flat dense')
 
                     ui.separator()
@@ -257,7 +259,7 @@ def register_constructor_page() -> None:
                             'HEX-код цвета',
                             value=selected[key],
                             preview=False,
-                            on_change=lambda event, k=key: recolor_value(k, event.value or ''),
+                            on_change=partial(change_color, key),
                         ).classes('w-full')
 
                     ui.separator()
@@ -267,7 +269,7 @@ def register_constructor_page() -> None:
                         on_click=lambda: ui.navigate.to('/profile'),
                     ).classes('w-full')
 
-        draw_slipper()
+        draw_slipper(scene, selected)
         scene.move_camera(**CAMERA_DEFAULT)
         try:
             await scene.initialized()
@@ -275,145 +277,7 @@ def register_constructor_page() -> None:
             ui.notify('Браузер не смог открыть 3D-сцену.', type='warning')
             return
 
-        # Вращение выполняется в браузере без запросов к серверу на каждом кадре.
-        rotation_js = r'''
-        (() => {
-            const sceneElement = getElement(__SCENE_ID__);
-            if (!sceneElement || !sceneElement.camera || !sceneElement.controls) return;
-
-            const key = '__tapkiCameraHold___SCENE_ID__';
-            const previous = window[key];
-            if (previous && previous.cleanup) previous.cleanup();
-
-            const configureControls = () => {
-                const controls = sceneElement.controls;
-                controls.enableRotate = false;
-                controls.enablePan = false;
-                controls.enableZoom = true;
-                controls.enableDamping = true;
-                controls.dampingFactor = 0.08;
-                controls.minDistance = 3;
-                controls.maxDistance = 18;
-            };
-            // При смене оси верха NiceGUI пересоздаёт управление камерой.
-            const createControls = sceneElement.create_controls;
-            sceneElement.create_controls = (up) => {
-                createControls(up);
-                configureControls();
-            };
-            configureControls();
-
-            const buttons = {
-                up: getHtmlElement(__UP_ID__),
-                down: getHtmlElement(__DOWN_ID__),
-                left: getHtmlElement(__LEFT_ID__),
-                right: getHtmlElement(__RIGHT_ID__),
-            };
-
-            const state = {
-                direction: null,
-                frame: 0,
-                lastTime: 0,
-            };
-
-            const stop = () => {
-                state.direction = null;
-                state.lastTime = 0;
-                if (state.frame) cancelAnimationFrame(state.frame);
-                state.frame = 0;
-            };
-            state.stop = stop;
-
-            const tick = (time) => {
-                if (!state.direction) {
-                    state.frame = 0;
-                    state.lastTime = 0;
-                    return;
-                }
-
-                const camera = sceneElement.camera;
-                const controls = sceneElement.controls;
-                if (!camera || !controls) {
-                    state.frame = requestAnimationFrame(tick);
-                    return;
-                }
-
-                const dt = state.lastTime
-                    ? Math.min((time - state.lastTime) / 1000, 0.04)
-                    : 0;
-                state.lastTime = time;
-
-                if (dt > 0) {
-                    // При вращении сохраняем расстояние до модели.
-                    const target = controls.target.clone();
-                    const offset = camera.position.clone().sub(target);
-                    const radius = offset.length();
-
-                    if (radius > 0.001) {
-                        const speed = 1.15; // Радиан в секунду.
-
-                        if (state.direction === 'left' || state.direction === 'right') {
-                            const worldUp = camera.up.clone().set(0, 0, 1);
-                            const angle = (state.direction === 'right' ? 1 : -1) * speed * dt;
-                            offset.applyAxisAngle(worldUp, angle);
-                            camera.up.applyAxisAngle(worldUp, angle).normalize();
-                        } else {
-                            const polar = Math.acos(Math.max(-1, Math.min(1, offset.z / radius)));
-                            const requestedDelta = (state.direction === 'up' ? -1 : 1) * speed * dt;
-                            const nextPolar = Math.max(0.12, Math.min(Math.PI - 0.12, polar + requestedDelta));
-                            const angle = nextPolar - polar;
-
-                            if (Math.abs(angle) > 0.000001) {
-                                const forward = target.clone().sub(camera.position).normalize();
-                                const rightAxis = forward.cross(camera.up.clone()).normalize();
-                                offset.applyAxisAngle(rightAxis, angle);
-                                camera.up.applyAxisAngle(rightAxis, angle).normalize();
-                            }
-                        }
-
-                        camera.position.copy(target.add(offset));
-                        camera.lookAt(controls.target);
-                        controls.update();
-                    }
-                }
-
-                state.frame = requestAnimationFrame(tick);
-            };
-
-            const start = (direction, element) => (event) => {
-                if (event.button !== undefined && event.button !== 0) return;
-                event.preventDefault();
-                state.direction = direction;
-                state.lastTime = 0;
-                sceneElement.camera_tween?.stop();
-                try { element.setPointerCapture(event.pointerId); } catch (_) {}
-                if (!state.frame) state.frame = requestAnimationFrame(tick);
-            };
-
-            const listeners = new AbortController();
-            const options = {signal: listeners.signal};
-            for (const [direction, element] of Object.entries(buttons)) {
-                if (!element) continue;
-                element.addEventListener('pointerdown', start(direction, element), {...options, passive: false});
-                for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) {
-                    element.addEventListener(name, stop, options);
-                }
-            }
-
-            for (const name of ['pointerup', 'pointercancel', 'blur']) {
-                window.addEventListener(name, stop, options);
-            }
-
-            state.cleanup = () => {
-                stop();
-                sceneElement.create_controls = createControls;
-                listeners.abort();
-            };
-
-            window[key] = state;
-        })();
-        '''
-
+        rotation_js = ROTATION_JS
         replacements = {
             '__SCENE_ID__': str(scene.id),
             '__UP_ID__': str(rotate_up.id),
@@ -424,3 +288,140 @@ def register_constructor_page() -> None:
         for placeholder, value in replacements.items():
             rotation_js = rotation_js.replace(placeholder, value)
         ui.run_javascript(rotation_js)
+
+
+# Браузер вращает камеру при удержании кнопки, без запроса на каждый кадр.
+ROTATION_JS = r'''
+// Подключает стрелки вращения к текущей сцене.
+(() => {
+    const sceneElement = getElement(__SCENE_ID__);
+    if (!sceneElement || !sceneElement.camera || !sceneElement.controls) return;
+
+    const key = '__tapkiCameraHold___SCENE_ID__';
+    window[key]?.cleanup();
+
+    // Оставляет приближение колёсиком и задаёт пределы приближения.
+    const configureControls = () => {
+        Object.assign(sceneElement.controls, {
+            enableRotate: false,
+            enablePan: false,
+            enableZoom: true,
+            enableDamping: true,
+            dampingFactor: 0.08,
+            minDistance: 3,
+            maxDistance: 18,
+        });
+    };
+    const createControls = sceneElement.create_controls;
+    // Возвращает наши настройки после того, как NiceGUI пересоздаст управление.
+    sceneElement.create_controls = (up) => {
+        createControls(up);
+        configureControls();
+    };
+    configureControls();
+
+    const buttons = {
+        up: getHtmlElement(__UP_ID__),
+        down: getHtmlElement(__DOWN_ID__),
+        left: getHtmlElement(__LEFT_ID__),
+        right: getHtmlElement(__RIGHT_ID__),
+    };
+
+    let direction = null;
+    let frame = 0;
+    let lastTime = 0;
+
+    // Останавливает вращение при отпускании стрелки или потере фокуса.
+    const stop = () => {
+        direction = null;
+        lastTime = 0;
+        if (frame) cancelAnimationFrame(frame);
+        frame = 0;
+    };
+
+    // Поворачивает камеру вокруг тапка на один шаг, сохраняя расстояние.
+    function rotateCamera(camera, controls, seconds) {
+        const target = controls.target.clone();
+        const offset = camera.position.clone().sub(target);
+        const radius = offset.length();
+        if (radius <= 0.001) return;
+        const speed = 1.15; // Радиан в секунду.
+        const step = speed * seconds;
+
+        let axis, angle;
+        if (direction === 'left' || direction === 'right') {
+            axis = camera.up.clone().set(0, 0, 1);
+            angle = direction === 'right' ? step : -step;
+        } else {
+            // Ограничиваем наклон, чтобы не перевернуть кадр на полюсе.
+            const polar = Math.acos(Math.max(-1, Math.min(1, offset.z / radius)));
+            const requested = polar + (direction === 'up' ? -step : step);
+            angle = Math.max(0.12, Math.min(Math.PI - 0.12, requested)) - polar;
+            if (Math.abs(angle) > 0.000001) {
+                const forward = target.clone().sub(camera.position).normalize();
+                axis = forward.cross(camera.up.clone()).normalize();
+            }
+        }
+        if (axis) {
+            offset.applyAxisAngle(axis, angle);
+            camera.up.applyAxisAngle(axis, angle).normalize();
+        }
+        camera.position.copy(target.add(offset));
+        camera.lookAt(controls.target);
+        controls.update();
+    }
+
+    // Вычисляет время между кадрами и запускает очередной шаг вращения.
+    function tick(time) {
+        if (!direction) return stop();
+        frame = requestAnimationFrame(tick);
+        const {camera, controls} = sceneElement;
+        if (!camera || !controls) return;
+
+        // Переводим миллисекунды в секунды и ограничиваем шаг после пропуска кадров.
+        let seconds = 0;
+        if (lastTime) {
+            seconds = Math.min((time - lastTime) / 1000, 0.04);
+        }
+        lastTime = time;
+        if (seconds > 0) rotateCamera(camera, controls, seconds);
+    }
+
+    // Запоминает направление нажатой стрелки и запускает вращение.
+    const start = (event, newDirection, element) => {
+        if (event.button !== undefined && event.button !== 0) return;
+        event.preventDefault();
+        direction = newDirection;
+        lastTime = 0;
+        sceneElement.camera_tween?.stop();
+        try { element.setPointerCapture(event.pointerId); } catch (_) {}
+        if (!frame) frame = requestAnimationFrame(tick);
+    };
+
+    const listeners = new AbortController();
+    const options = {signal: listeners.signal};
+    for (const [direction, element] of Object.entries(buttons)) {
+        if (!element) continue;
+        element.addEventListener(
+            'pointerdown', event => start(event, direction, element),
+            {...options, passive: false},
+        );
+        for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+            element.addEventListener(name, stop, options);
+        }
+    }
+
+    for (const name of ['pointerup', 'pointercancel', 'blur']) {
+        window.addEventListener(name, stop, options);
+    }
+
+    // Снимает старые обработчики перед повторной настройкой сцены.
+    const cleanup = () => {
+        stop();
+        sceneElement.create_controls = createControls;
+        listeners.abort();
+    };
+
+    window[key] = {stop, cleanup};
+})();
+'''
